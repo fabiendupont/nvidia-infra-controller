@@ -230,6 +230,46 @@ jobs:
           key: ${{ steps.go-cache.outputs.key }}
           cache-hit: ${{ steps.go-cache.outputs.cache-hit }}
 
+  # The Ansible collection is generated from the OpenAPI spec. Almost all of
+  # it is untracked build artifacts; the one committed generated surface is
+  # the docs/index.yml Module Reference navigation. Regenerating must leave
+  # the repository clean, so a spec change cannot merge with a stale module
+  # navigation. This feeds rest-ci-pass through the lint-and-test caller in
+  # rest-ci.yml; the full collection validation (sanity, unit tests, build)
+  # stays in ansible-ci.yml.
+  check-ansible-generated:
+    name: Check Ansible Generated Navigation
+    runs-on: linux-amd64-cpu4
+    continue-on-error: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # This workflow defaults to running in rest-api; the root Makefile
+      # owns the ansible target and the cleanliness check must see the whole
+      # repository, so both steps run from the repository root.
+      - name: Install generator dependencies
+        run: pip install pyyaml
+
+      - name: Regenerate Ansible collection
+        working-directory: .
+        run: make ansible
+
+      - name: Check for uncommitted changes
+        working-directory: .
+        run: >-
+          bash scripts/check-repo-clean.sh "Ansible collection generation"
+          "make ansible (from the repository root)"
+
   check-protobuf-generated:
     name: Check Protobuf Generated Code
     runs-on: linux-amd64-cpu4

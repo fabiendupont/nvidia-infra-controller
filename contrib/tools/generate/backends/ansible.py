@@ -32,6 +32,58 @@ _PATH_PARAM_RE = re.compile(r'\{(\w+)\}')
 # from this constant, and `make ansible` names the ignore file from it.
 SANITY_IGNORE_ANSIBLE_VERSION = '2.21'
 
+# galaxy.yml is a build artifact: the generator creates it from this template
+# when missing and updates spec_version in place otherwise. The release
+# workflow stamps the collection version into it before the final generation
+# run so module version_added names the release being built.
+_GALAXY_TEMPLATE = '''# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+namespace: nvidia
+name: infra_controller
+version: 0.0.0  # Set by CI at release time from the git tag
+readme: README.md
+authors:
+  - NVIDIA CORPORATION
+description: Ansible collection for NVIDIA Infra Controller (NICo) — automate GPU bare-metal provisioning, VPCs,
+  networking, and instance lifecycle via the REST API
+license:
+  - Apache-2.0
+tags:
+  - nvidia
+  - infra_controller
+  - infrastructure
+  - nico
+  - gpu
+  - bare_metal
+  - networking
+  - cloud
+  - datacenter
+  - openapi
+  - rest_api
+  - automation
+repository: https://github.com/dsx-ai-factory/infra-controller
+# spec_version: "2.0.0"
+changelog: CHANGELOG.md
+build_ignore:
+  - '*.pyc'
+  - '__pycache__'
+  - 'tests/output'
+  - '.pytest_cache'
+  - '*.tar.gz'
+'''
+
+# runtime.yml is a build artifact: the generator seeds it when missing and
+# regenerates the action_groups.all module list in place otherwise.
+_RUNTIME_SEED = '''# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+requires_ansible: '>=2.14.0'
+
+action_groups:
+    all: []
+'''
+
 
 def tag_to_module_name(tag):
     """Convert an OpenAPI tag name to a snake_case Ansible module name.
@@ -1675,6 +1727,9 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # Update spec_version in ansible/galaxy.yml only when root is explicitly supplied.
     if root and not dry_run:
         galaxy_path = os.path.join(root, 'contrib', 'ansible', 'galaxy.yml')
+        if not os.path.exists(galaxy_path):
+            with open(galaxy_path, 'w') as f:
+                f.write(_GALAXY_TEMPLATE)
         if os.path.exists(galaxy_path):
             with open(galaxy_path, 'r') as f:
                 galaxy_content = f.read()
@@ -1919,6 +1974,10 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # Use text substitution to preserve the SPDX header and all formatting.
     if root and not dry_run:
         runtime_path = os.path.join(root, 'contrib', 'ansible', 'meta', 'runtime.yml')
+        if not os.path.exists(runtime_path):
+            os.makedirs(os.path.dirname(runtime_path), exist_ok=True)
+            with open(runtime_path, 'w') as f:
+                f.write(_RUNTIME_SEED)
         if os.path.exists(runtime_path):
             with open(runtime_path, 'r') as f:
                 content = f.read()
@@ -1956,6 +2015,7 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # series — bump SANITY_IGNORE_ANSIBLE_VERSION and the CI pin together.
     if root and not dry_run:
         sanity_dir = os.path.join(root, 'contrib', 'ansible', 'tests', 'sanity')
+        os.makedirs(sanity_dir, exist_ok=True)
         ignore_path = os.path.join(sanity_dir, 'ignore-%s.txt' % SANITY_IGNORE_ANSIBLE_VERSION)
         for stale in glob.glob(os.path.join(sanity_dir, 'ignore*.txt')):
             if stale != ignore_path:

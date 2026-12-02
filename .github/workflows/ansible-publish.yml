@@ -21,6 +21,24 @@ on:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
 
+# Serialize release publications: when two release tags are cut close
+# together, the earlier release must finish publishing before the next
+# release's inventory restore reads Galaxy. Without this, the restore can
+# observe the previous release as not yet published and stamp every module
+# with the current version_added — a value Galaxy cannot correct later.
+#
+# Known GitHub limitation, accepted deliberately: a concurrency group
+# retains only the single latest pending run. If three release tags are
+# pushed while one publication is still running, the middle run is
+# cancelled and must be rerun manually. That outcome is recoverable —
+# this workflow is designed for reruns (duplicate Galaxy versions are
+# tolerated as already-published and the GitHub release upload uses
+# --clobber) — whereas the race this serialization closes would publish
+# permanently wrong version_added values.
+concurrency:
+  group: ansible-galaxy-publish
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -39,6 +57,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history: the previous release tag provides the module
+          # inventory that version_added is computed against.
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -46,9 +67,10 @@ jobs:
           python-version: '3.14'
 
       - name: Install dependencies
-        # Mirror ansible-ci.yml: the series matching the committed sanity
-        # ignores requires Python >= 3.12, and the published artifact must be
-        # built with the same ansible-core series CI validates.
+        # Mirror ansible-ci.yml: the series pinned by the generator's
+        # SANITY_IGNORE_ANSIBLE_VERSION requires Python >= 3.12, and the
+        # published artifact must be built with the same ansible-core series
+        # CI validates.
         run: |
           ANSIBLE_SERIES=$(sed -n "s/^SANITY_IGNORE_ANSIBLE_VERSION = '\([0-9][0-9.]*\)'.*/\1/p" contrib/tools/generate/backends/ansible.py)
           if [ -z "$ANSIBLE_SERIES" ]; then
@@ -71,6 +93,16 @@ jobs:
           echo "$VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
             || { echo "ERROR: tag must be strict semver (vX.Y.Z), got: $VERSION"; exit 1; }
 
+      - name: Generate collection scaffold
+        # galaxy.yml is an untracked build artifact: generate the scaffold
+        # first so the version stamp below has a file to stamp.
+        run: |
+          python3 contrib/tools/generate/generate.py \
+            --backend ansible \
+            --spec rest-api/openapi/spec.yaml \
+            --output contrib/ansible/plugins/modules \
+            --root .
+
       - name: Stamp release version in galaxy.yml and CHANGELOG.md
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -78,7 +110,124 @@ jobs:
           sed -i "s/^version:.*/version: $VERSION/" contrib/ansible/galaxy.yml
           sed -i "s/^## Unreleased.*/## v$VERSION/" contrib/ansible/CHANGELOG.md
 
+      - name: Restore previous release module inventory
+        # Module version_added must name only modules new since the previous
+        # release. The generator computes that by diffing its generated
+        # module list against contrib/ansible/meta/runtime.yml, so restore
+        # the previous release's inventory before the final generation run.
+        # Clear the scaffold inventory first: the scaffold run already
+        # wrote the full current module list, which would suppress
+        # version_added entirely.
+        #
+        # The inventory baseline comes from, in order: the previous final
+        # release tag's tracked runtime.yml (releases cut before that file
+        # became a build artifact), or the collection tarball attached to
+        # the previous GitHub release (which always packages
+        # meta/runtime.yml). runtime.yml is itself a build artifact; the
+        # generator rewrites it with the new module list.
+        #
+        # Whenever the inventory cannot be recovered, the previous version
+        # must not already be published on Galaxy: wrong version_added
+        # values are permanent there. Every non-recovery path routes
+        # through the same Galaxy publication check, which only permits
+        # the every-module-is-new fallback on a clean 404.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          require_no_published_collection() {
+            # The every-module-is-new fallback is valid only when no version
+            # of the collection has ever been published: version_added is
+            # permanent on Galaxy, and any published version proves modules
+            # exist that must not carry the current version. Query the full
+            # version list rather than PREV_TAG alone — a previous release
+            # can fail its publication entirely, leaving Galaxy with older
+            # versions but nothing at PREV_TAG. The list endpoint returns
+            # 200 with an empty result for an unknown collection; any other
+            # API outcome must fail the job rather than select the
+            # fallback.
+            local count current_http
+            count=$(curl -s -L \
+              "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index/nvidia/infra_controller/versions/?limit=1" \
+              | jq -r '.meta.count' 2>/dev/null) || true
+            if [ -z "$count" ] || [ "$count" = "null" ]; then
+              echo "ERROR: cannot query Galaxy for published versions of the collection."
+              exit 1
+            fi
+            if [ "$count" != "0" ]; then
+              # Exclude the version being built: a rerun repairing a
+              # partially published release (Galaxy publish succeeded,
+              # GitHub release failed) must reach the duplicate-publication
+              # recovery in the publish step, not stop here.
+              current_http=$(curl -s -o /dev/null -w '%{http_code}' -L \
+                "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index/nvidia/infra_controller/versions/${VERSION}/")
+              if [ "$current_http" != "200" ] || [ "$count" != "1" ]; then
+                echo "ERROR: the collection has ${count} published version(s) on Galaxy, but the module inventory of the previous release is unrecoverable."
+                echo "Repair the ${PREV_TAG:-previous} release (or the latest published one) before cutting this one."
+                exit 1
+              fi
+              echo "Version ${VERSION} is the only published version; continuing this repair rerun."
+            fi
+            echo "No previous inventory; every module is new in this release."
+          }
+
+          # The baseline is the greatest final release version strictly
+          # earlier than the one being built, reachable from HEAD.
+          # git describe cannot express that (it prefers the nearest tag,
+          # which can be a later version sharing the same commit), so list
+          # the final tags merged into HEAD — pre-release tags
+          # (vX.Y.Z-rc.N, vX.Y.Z-pr) are skipped by this workflow and
+          # carry no release artifact — and take the version-ordered
+          # predecessor of the current version.
+          PREV_TAG=$( \
+            { git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' \
+                | sed 's/^v//' \
+                | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$'; echo "$VERSION"; } \
+            | sort -V -u \
+            | awk -v v="$VERSION" '$0 == v { if (prev != "") print "v" prev } { prev = $0 }' )
+          rm -f contrib/ansible/meta/runtime.yml
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous final release tag found."
+            require_no_published_collection
+          elif git cat-file -e "$PREV_TAG:contrib/ansible/meta/runtime.yml" 2>/dev/null; then
+            git show "$PREV_TAG:contrib/ansible/meta/runtime.yml" > contrib/ansible/meta/runtime.yml
+            echo "Restored module inventory from the $PREV_TAG source tree."
+          elif DL_ERR=$(gh release download "$PREV_TAG" \
+                --pattern 'nvidia-infra_controller-*.tar.gz' \
+                --dir "${RUNNER_TEMP}/prev-release" \
+                --repo "$GITHUB_REPOSITORY" 2>&1); then
+            # Extract into a temporary file and move it into place only when
+            # the tarball holds a non-empty runtime.yml: a bad artifact or a
+            # glob surprise must not abort the release (bash -e) or leave an
+            # empty file that the generator would read as an empty inventory.
+            if tar -xzf "${RUNNER_TEMP}"/prev-release/nvidia-infra_controller-*.tar.gz \
+                 -O meta/runtime.yml > "${RUNNER_TEMP}/prev-runtime.yml" \
+               && [ -s "${RUNNER_TEMP}/prev-runtime.yml" ]; then
+              mv "${RUNNER_TEMP}/prev-runtime.yml" contrib/ansible/meta/runtime.yml
+              echo "Restored module inventory from the $PREV_TAG release artifact."
+            else
+              rm -f "${RUNNER_TEMP}/prev-runtime.yml"
+              echo "Release artifact for $PREV_TAG has no usable runtime.yml."
+              require_no_published_collection
+            fi
+          elif echo "$DL_ERR" | grep -qiE 'release not found|no assets'; then
+            # Expected when the previous release predates collection
+            # publishing: no release, or no collection tarball attached.
+            require_no_published_collection
+          else
+            # Any other download failure (authentication, rate limit,
+            # network, API error) must fail the release instead of silently
+            # treating every module as new: Galaxy does not allow
+            # republishing a version, so wrong version_added values would
+            # be permanent.
+            echo "$DL_ERR"
+            echo "ERROR: cannot read the $PREV_TAG release to restore the module inventory."
+            exit 1
+          fi
+
       - name: Generate Ansible collection modules
+        # Second run: galaxy.yml now carries the release version, so module
+        # version_added is stamped from it.
         run: |
           python3 contrib/tools/generate/generate.py \
             --backend ansible \
